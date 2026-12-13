@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0" />
+<title>Rubik's Cube — 3D Puzzle</title>
+<meta name="description" content="A realistic 3D Rubik's Cube game built with three.js." />
+<style>
+  :root {
+    --bg-top: #1b2430;
+    --bg-bottom: #070a10;
+    --panel: rgba(12, 16, 22, 0.82);
+    --ink: #e8edf4;
+    --muted: #9aa7b8;
+    --accent: #6fd3ff;
+    --accent-2: #ffb14e;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    touch-action: none;
+    -webkit-touch-callout: none;
+    font-family: "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
+    background: radial-gradient(120% 90% at 50% 12%, var(--bg-top) 0%, var(--bg-bottom) 72%);
+    color: var(--ink);
+    overflow: hidden;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  body { position: relative; }
+
+  #stage {
+    position: absolute;
+    inset: 0;
+    display: block;
+  }
+
+  #vignette {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(75% 65% at 50% 45%, transparent 40%, rgba(0, 0, 0, 0.55) 100%);
+  }
+
+  #hud {
+    position: absolute;
+    top: 18px;
+    left: 18px;
+    right: 18px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    pointer-events: none;
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+  }
+
+  .hud-block {
+    background: var(--panel);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
+    padding: 10px 14px 12px;
+    min-width: 168px;
+  }
+
+  .hud-label {
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+
+  .hud-value {
+    font-size: 26px;
+    font-weight: 600;
+    line-height: 1.1;
+  }
+
+  .hud-sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 6px;
+  }
+
+  .hud-right { display: flex; gap: 10px; }
+
+  .hud-right .hud-block { min-width: 118px; }
+
+  .hud-right .hud-block .hud-value { font-size: 20px; }
+
+  #timer { color: var(--ink); }
+
+  #timer.low { color: #ff6b6b; }
+
+  .hud-moves { color: var(--accent-2); }
+
+  .hud-best { color: var(--muted); }
+
+  #toast {
+    position: absolute;
+    top: 84px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 13px;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 260ms ease;
+  }
+
+  #toast.on { opacity: 1; color: var(--accent); }
+
+  #controls {
+    position: absolute;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    justify-content: center;
+    max-width: 92%;
+    font-size: 11px;
+    color: var(--muted);
+    pointer-events: none;
+  }
+
+  .key {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    white-space: nowrap;
+  }
+
+  .key b {
+    font-family: "SFMono-Regular", "Consolas", "Menlo", monospace;
+    font-size: 11px;
+    color: var(--ink);
+    letter-spacing: 0.06em;
+  }
+
+  .key i { font-style: normal; color: var(--muted); }
+
+  .key span { color: var(--muted); }
+
+  #hint {
+    position: absolute;
+    bottom: 96px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 12px;
+    color: var(--muted);
+    pointer-events: none;
+    opacity: 0.75;
+  }
+
+  #hint b { color: var(--ink); font-weight: 600; }
+
+  @media (max-width: 720px), (pointer: coarse) {
+    #controls { display: none; }
+    #hint { font-size: 11px; opacity: 0.6; }
+  }
+
+  /* --- Smart phone controls ------------------------------------------- *
+   * Touch-only devices get an on-screen control pad instead of the
+   * keyboard legend: a face-turn pad (tap a face to turn it CW, tap the
+   * prime / double chips to modify the last move), a rotate chip that
+   * explains the one-finger orbit gesture, a scramble chip, and
+   * undo/redo chips. The pad is hidden on desktops, which keep the
+   * keyboard + mouse gestures.
+   * --------------------------------------------------------------- */
+  #phone-controls {
+    position: absolute;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: none;
+    flex-direction: column;
+    gap: 10px;
+    pointer-events: none;
+  }
+
+  .pad-row { display: flex; gap: 8px; }
+
+  .pad {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 46px;
+    height: 42px;
+    padding: 6px 10px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: var(--ink);
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .pad small { font-size: 10px; color: var(--muted); font-weight: 400; }
+
+  .pad.wide { min-width: 92px; }
+
+  .pad:active { background: rgba(111, 211, 255, 0.22); border-color: var(--accent); }
+
+  @media (max-width: 720px), (pointer: coarse) {
+    #phone-controls { display: flex; }
+    #hint { font-size: 11px; opacity: 0.6; }
+  }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="vignette"></div>
+
+<div id="hud">
+  <div class="hud-block">
+    <div class="hud-label">Time</div>
+    <div class="hud-value" id="timer">0:00.0</div>
+    <div class="hud-sub" id="state">Scrambling…</div>
+  </div>
+  <div class="hud-right">
+    <div class="hud-block">
+      <div class="hud-label">Moves</div>
+      <div class="hud-moves hud-value" id="moves">0</div>
+    </div>
+    <div class="hud-block">
+      <div class="hud-label">Best</div>
+      <div class="hud-best hud-value" id="best">—</div>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<div id="hint">Drag to orbit the camera. <b>Right-drag a sticker</b> to turn it — or type a move like <b>R U R' U'</b>.</div>
+
+<div id="phone-controls">
+  <div class="pad-row">
+    <span class="pad" data-move="U">U</span>
+    <span class="pad" data-move="D">D</span>
+    <span class="pad" data-move="L">L</span>
+    <span class="pad" data-move="R">R</span>
+    <span class="pad" data-move="F">F</span>
+    <span class="pad" data-move="B">B</span>
+  </div>
+  <div class="pad-row">
+    <span class="pad" data-modify="prime">'<small>counter-clockwise</small></span>
+    <span class="pad" data-modify="double">2<small>double turn</small></span>
+    <span class="pad wide" data-action="rotate">Rotate<small>drag empty space</small></span>
+    <span class="pad wide" data-action="scramble">Scramble</span>
+    <span class="pad wide" data-action="undo">Undo</span>
+    <span class="pad wide" data-action="redo">Redo</span>
+  </div>
+</div>
+
+<div id="controls">
+  <span class="key"><b>R L U D F B</b><span>turn a face</span></span>
+  <span class="key"><b>'</b><span>counter-clockwise</span></span>
+  <span class="key"><b>2</b><span>double turn</span></span>
+  <span class="key"><b>M E S</b><span>middle slices</span></span>
+  <span class="key"><b>x y z</b><span>whole-cube rotations</span></span>
+  <span class="key"><b>Shift + letter</b><span>upper-case moves</span></span>
+  <span class="key"><b>Space</b><span>scramble</span></span>
+  <span class="key"><b>Ctrl+Z</b><span>undo</span></span>
+  <span class="key"><b>Ctrl+R</b><span>redo</span></span>
+  <span class="key"><b>Backspace</b><span>clear queue</span></span>
+  <span class="key"><b>Left drag</b><span>orbit the camera</span></span>
+  <span class="key"><b>Right drag</b><span>turn a face</span></span>
+  <span class="key"><b>Wheel</b><span>zoom</span></span>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module" src="./game.js"></script>
+</body>
+</html>
