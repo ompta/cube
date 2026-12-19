@@ -394,13 +394,13 @@ controls.minDistance = 4.5;
 controls.maxDistance = 14;
 
 /*
- * Smart phone tuning: on touch devices TrackballControls maps one-finger
- * drags through the same screen rect, so rotate/zoom need a slightly higher
- * rotateSpeed (finger drags cover fewer pixels than mouse drags) and pinch
- * zoom works automatically via the controls' built-in multi-touch handling.
+ * Smart phone tuning: on touch devices a one-finger drag must turn the cube,
+ * never tumble the camera — the twist gesture (commitDrag/twistMove) reads the
+ * drag directly off the canvas, so the controls' own rotate is disabled here.
+ * Pinch-zoom still works because it is gated by noZoom, not noRotate.
  */
 if (IS_TOUCH_DEVICE) {
-  controls.rotateSpeed = 3.0;
+  controls.noRotate = true;
   controls.zoomSpeed = 1.4;
 }
 
@@ -579,7 +579,7 @@ const toastEl = document.getElementById('toast');
  */
 const hintEl = document.getElementById('hint');
 hintEl.innerHTML = IS_TOUCH_DEVICE
-  ? 'Drag <b>empty space</b> to orbit the camera. <b>Drag a sticker</b> to turn it — or tap the pad below.'
+  ? '<b>Drag a sticker</b> to turn that face — or tap the pad below.'
   : 'Drag to orbit the camera. <b>Right-drag a sticker</b> to turn it — or type a move like <b>R U R\' U\'</b>.';
 
 /* `state` itself is declared up near the top of the file (see section 2) —
@@ -872,9 +872,10 @@ function commitDrag(dx, dy) {
 
 renderer.domElement.addEventListener('pointerdown', (event) => {
   // Desktop: the face-turn gesture uses the RIGHT button so it never fights
-  // the left-drag orbit. Touch: there is no right button, so the gesture is
-  // told apart by where it starts — on a sticker it twists that face, on
-  // empty space it orbits the camera (which TrackballControls drives).
+  // the left-drag orbit. Touch: there is no right button, and the camera never
+  // orbits (noRotate is set for touch), so the gesture is told apart by where
+  // it starts — on a sticker it twists that face, on empty space it does
+  // nothing (pinch-zoom is the only camera gesture left on touch).
   const isFaceTwist = IS_TOUCH_DEVICE
     ? event.pointerType === 'touch'
     : event.button === 2;
@@ -954,9 +955,9 @@ phoneControls.addEventListener('click', (event) => {
         ? last.slice(0, -1) : last + '2';
     }
   } else if (action === 'rotate') {
-    // The pad chip is a legend for the one-finger orbit gesture; the gesture
-    // itself is handled by TrackballControls, so the tap only explains it.
-    toast('Drag empty space to orbit');
+    // On touch the camera never orbits — a drag turns the cube instead. The
+    // chip is kept as a legend for that drag gesture.
+    toast('Drag a sticker to turn that face');
   } else if (action === 'scramble') {
     newGame();
     toast('Scrambled');
