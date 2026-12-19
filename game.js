@@ -416,28 +416,29 @@ controls.dynamicDampingFactor = 0.12;
  * before the controls' own listener), so the controls never see a suppressed
  * gesture.
  */
+/*
+ * Suppress camera motion for the duration of a sticker gesture. TrackballControls
+ * has an "enabled" flag that every one of its pointer handlers checks on entry
+ * (`if (this.enabled === false) return;`), so a face-twist gesture neutralises
+ * the camera by turning the controls off for the gesture's duration. The flag is
+ * decided synchronously in the canvas pointerdown listener below (registered
+ * before the controls' own listener), so the controls never accumulate rotation
+ * state for a suppressed gesture.
+ */
 let suppressCameraGesture = false;
 controls.minDistance = 4.5;
 controls.maxDistance = 14;
 
 /*
- * The controls' own pointer handlers run before ours (they registered first),
- * so the suppression flag has to be read inside those handlers rather than
- * cleared by a listener of our own. Wrapping the prototype methods is the
- * only way to gate them without editing the addon.
+ * The controls' own pointer handlers run after ours (ours registered first), so
+ * by the time the controls see a pointerdown the suppression flag is already set.
+ * Mirror that flag onto the controls' built-in enabled switch: when a gesture is
+ * suppressed the controls ignore every pointer event until the gesture ends.
  */
-const CONTROLS_POINTER_METHODS = [
-  'pointerdown', 'pointermove', 'pointerup', 'wheel',
-  'touchstart', 'touchmove', 'touchend', 'touchcancel',
-];
-CONTROLS_POINTER_METHODS.forEach((name) => {
-  const original = controls.prototype[name];
-  if (!original) return;
-  controls.prototype[name] = (event) => {
-    if (suppressCameraGesture) return;
-    original(event);
-  };
-});
+function applyCameraGestureSuppression() {
+  controls.enabled = !suppressCameraGesture;
+}
+applyCameraGestureSuppression();
 
 /*
  * Smart phone tuning: on touch devices TrackballControls maps one-finger
@@ -1099,6 +1100,7 @@ function commitDrag(dropX, dropY) {
   const name = dragDropMove(drag.panel, panelAt(dropX, dropY));
   drag = null;
   suppressCameraGesture = false;
+  applyCameraGestureSuppression();
   if (name) enqueue(name);
 }
 
@@ -1126,6 +1128,7 @@ renderer.domElement.addEventListener('pointerdown', (event) => {
   // the rest of this gesture. This runs before the controls' own pointerdown
   // handler (ours registered first), so the controls never see the gesture.
   suppressCameraGesture = true;
+  applyCameraGestureSuppression();
 });
 
 renderer.domElement.addEventListener('pointermove', (event) => {
@@ -1142,7 +1145,7 @@ renderer.domElement.addEventListener('pointerup', (event) => {
   const isFaceTwist = IS_TOUCH_DEVICE
     ? event.pointerType === 'touch'
     : event.button === 2;
-  if (!isFaceTwist) { drag = null; suppressCameraGesture = false; return; }
+  if (!isFaceTwist) { drag = null; suppressCameraGesture = false; applyCameraGestureSuppression(); return; }
   // A release is the drop point. Even a release that never moved far enough
   // to change panels has to clear the pending gesture so the next press
   // starts clean.
@@ -1154,6 +1157,7 @@ renderer.domElement.addEventListener('pointercancel', (event) => {
   if (!drag) return;
   drag = null;
   suppressCameraGesture = false;
+  applyCameraGestureSuppression();
 });
 
 /* ------------------------------------------------------------------ *
