@@ -27,14 +27,6 @@ import { TrackballControls } from 'three/addons/controls/TrackballControls.js';
 const IS_TOUCH_DEVICE = window.matchMedia?.('(pointer: coarse)').matches
   || navigator.maxTouchPoints > 0;
 
-/*
- * Touch gestures are split by where they start:
- *  • on a sticker (a cube panel) → a face turn, and the camera must not
- *    move for the whole gesture;
- *  • anywhere else (empty space) → the camera orbits as usual.
- */
-let gestureIsFaceTwist = false;
-
 /* ------------------------------------------------------------------ *
  * 1. Cube state — the single source of truth.
  * ------------------------------------------------------------------ */
@@ -367,28 +359,86 @@ camera.position.set(4.4, 4.2, 5.6);
 const canvasElement = renderer.domElement;
 let activePointerType = null;
 
-canvasElement.addEventListener('pointerdown', (event) => {
-  activePointerType = event.pointerType;
-});
-canvasElement.addEventListener('pointercancel', (event) => {
-  activePointerType = null;
-});
+/*
+ * Which pointerId belongs to a gesture that is currently grabbing the cube.
+ * TrackballControls keeps its rotation delta in private `_moveCurr`/`_movePrev`
+ * that no outside code can reach, so the only lever we have over the camera is
+ * whether update() runs. A grab therefore suppresses that call for the whole
+ * gesture (see tick()), which freezes the camera: rotateCamera() ends by
+ * copying _moveCurr into _movePrev, so skipping update() leaves the delta at
+ * zero and the camera exactly where it was.
+ */
+let grabPointerId = null;
 
 /*
- * The raycast hit for the gesture in flight, or null when the gesture did not
- * start on a cube panel. Decided synchronously on pointerdown — before the
- * controls' own pointerdown handler runs — so the controls can already be told
- * to ignore the gesture when it is a face twist.
+ * The raycaster used to tell a cube grab from an empty-space orbit. It is
+ * declared here rather than down with the face-twist listeners because the
+ * capture wrapper above runs on the very first pointerdown, and a `const`
+ * further down the file would still be in its temporal dead zone at that
+ * point.
  */
-let hit = null;
+const raycaster = new THREE.Raycaster();
+const pointerNdc = new THREE.Vector2();
+
+/*
+ * Is this press grabbing the cube? The raycast is the same one the face-twist
+ * gesture performs, so the two listeners can never disagree about what a
+ * gesture is: a press that hits a cubie is a grab, one that hits empty space
+ * is an orbit.
+ *
+ * The canvas fills the viewport (see #stage in index.html), so offsetX/offsetY
+ * and pageX/pageY are the same numbers here; offsetX/offsetY is what the rest
+ * of this file already uses.
+ */
+function hitCubie(event) {
+  pointerNdc.set(
+    (event.offsetX / window.innerWidth) * 2 - 1,
+    -(event.offsetY / window.innerHeight) * 2 + 1,
+  );
+  raycaster.setFromCamera(pointerNdc, camera);
+  return raycaster.intersectObjects(cubies.map((c) => c.group), true).length > 0;
+}
+
+canvasElement.addEventListener('pointerdown', (event) => {
+  activePointerType = event.pointerType;
+
+  /*
+   * Decide the camera policy for this gesture before the controls see it.
+   *
+   * A desktop right-button press is always a face twist, never an orbit, so
+   * it must not freeze the camera — the left-drag orbit stays exactly as it
+   * was. Touch has no second button, so every touch is told apart by where it
+   * starts: on the cube it twists, off the cube it orbits.
+   */
+  const isGrab = event.pointerType === 'touch'
+    ? hitCubie(event)
+    : event.button === 2 && hitCubie(event);
+
+  if (isGrab) {
+    grabPointerId = event.pointerId;
+    /*
+     * A captured pointer fires neither pointermove nor pointerup on the
+     * element that captured it — the browser retargets them to the capture
+     * owner — so leaving the grab uncaptured is what lets the face-twist
+     * listeners below see the drag at all.
+     */
+    return;
+  }
+  grabPointerId = null;
+});
+canvasElement.addEventListener('pointercancel', (event) => {
+  // A cancelled grab has to clear the flag or the next gesture inherits it.
+  if (event.pointerId === grabPointerId) grabPointerId = null;
+  activePointerType = null;
+});
 
 ['setPointerCapture', 'releasePointerCapture'].forEach((method) => {
   if (typeof canvasElement[method] !== 'function') return; // not a pointer-capable target
   const original = canvasElement[method];
   canvasElement[method] = (pointerId) => {
-    // Touch gestures stay uncaptured so the canvas keeps receiving the
-    // drag; mouse gestures keep the controls' default capture.
-    if (activePointerType === 'touch') return;
+    // Touch gestures and cube grabs stay uncaptured so the canvas keeps
+    // receiving the drag; mouse gestures keep the controls' default capture.
+    if (activePointerType === 'touch' || pointerId === grabPointerId) return;
     original.call(canvasElement, pointerId);
   };
 });
@@ -406,39 +456,8 @@ controls.panSpeed = 0.6;
 controls.noPan = true;
 controls.staticMoving = false;
 controls.dynamicDampingFactor = 0.12;
-
-/*
- * Suppress camera motion for the duration of a sticker gesture. TrackballControls
- * has no "enabled" flag, so the gesture's own input is neutralised at the
- * source: while a face-twist is in flight, the controls' pointer handlers
- * return early and no rotation/zoom/pan state is accumulated. The flag is
- * decided synchronously in the canvas pointerdown listener below (registered
- * before the controls' own listener), so the controls never see a suppressed
- * gesture.
- */
-/*
- * Suppress camera motion for the duration of a sticker gesture. TrackballControls
- * has an "enabled" flag that every one of its pointer handlers checks on entry
- * (`if (this.enabled === false) return;`), so a face-twist gesture neutralises
- * the camera by turning the controls off for the gesture's duration. The flag is
- * decided synchronously in the canvas pointerdown listener below (registered
- * before the controls' own listener), so the controls never accumulate rotation
- * state for a suppressed gesture.
- */
-let suppressCameraGesture = false;
 controls.minDistance = 4.5;
 controls.maxDistance = 14;
-
-/*
- * The controls' own pointer handlers run after ours (ours registered first), so
- * by the time the controls see a pointerdown the suppression flag is already set.
- * Mirror that flag onto the controls' built-in enabled switch: when a gesture is
- * suppressed the controls ignore every pointer event until the gesture ends.
- */
-function applyCameraGestureSuppression() {
-  controls.enabled = !suppressCameraGesture;
-}
-applyCameraGestureSuppression();
 
 /*
  * Smart phone tuning: on touch devices TrackballControls maps one-finger
@@ -479,7 +498,6 @@ for (let x = -1; x <= 1; x++) {
       const coord = [x, y, z];
       const group = new THREE.Group();
       group.position.set(x * GAP, y * GAP, z * GAP);
-      const cubie = { group, coord: coord.slice() };
 
       const body = new THREE.Mesh(bodyGeometry, bodyMaterial);
       body.castShadow = true;
@@ -492,7 +510,6 @@ for (let x = -1; x <= 1; x++) {
           roughness: 0.3, metalness: 0.05, side: THREE.DoubleSide,
         });
         const sticker = new THREE.Mesh(stickerGeometry, material);
-        sticker.userData.facelet = idx;
         const offset = CUBIE / 2 + 0.012;
         sticker.position.set(nx * offset, ny * offset, nz * offset);
         // A plane faces +Z by default; rotate it to point along the normal.
@@ -507,10 +524,7 @@ for (let x = -1; x <= 1; x++) {
       }
 
       scene.add(group);
-      // The body's coord is kept in sync by finishTurn() so the body-hit
-      // lookup in faceletAtHit() stays correct after every turn.
-      body.userData.cubie = cubie;
-      cubies.push(cubie);
+      cubies.push({ group, coord });
     }
   }
 }
@@ -589,9 +603,6 @@ function finishTurn() {
       Math.round(c.group.position.y),
       Math.round(c.group.position.z),
     ];
-    // Keep the body's back-reference in step with the cubie record, which is
-    // what faceletAtHit() reads for hits on the black plastic.
-    c.group.children[0].userData.cubie = c;
     // Hand the cubie back to the scene. Removing the pivot alone would drop
     // its children (the cubies) out of the scene graph and make them vanish.
     pivot.remove(c.group);
@@ -634,8 +645,8 @@ const toastEl = document.getElementById('toast');
  */
 const hintEl = document.getElementById('hint');
 hintEl.innerHTML = IS_TOUCH_DEVICE
-  ? 'Drag <b>empty space</b> to orbit the camera. <b>Drag a panel onto another</b> to turn that line — or tap the pad below.'
-  : 'Drag to orbit the camera. <b>Right-drag a panel onto another</b> to turn that line — or type a move like <b>R U R\' U\'</b>.';
+  ? 'Drag <b>the cube</b> to turn it — the camera stays put. <b>Drag empty space</b> to orbit — or tap the pad below.'
+  : 'Drag to orbit the camera. <b>Right-drag a sticker</b> to turn it — the camera stays put — or type a move like <b>R U R\' U\'</b>.';
 
 /* `state` itself is declared up near the top of the file (see section 2) —
  * redeclaring it here would shadow it and break startTurn()/undo(). */
@@ -795,9 +806,6 @@ function redo() {
  * the sign. This is the simplest reliable gesture — a full drag-to-twist
  * is left to the keyboard for precision.
  */
-const raycaster = new THREE.Raycaster();
-const pointer = new THREE.Vector2();
-
 /*
  * Face-click turns: press on a sticker, drag, release. The face normal and
  * the drag direction pick which layer turns and which way. We map the drag
@@ -805,10 +813,8 @@ const pointer = new THREE.Vector2();
  * layer about the face's own axis.
  */
 /*
- * Kept for the test harness and for callers that already know a world drag
- * vector: the swipe form of a twist. The touch gesture itself now uses the
- * drag-and-drop rule in dragDropMove() below, which needs no camera basis at
- * all — the panels the gesture starts and ends on decide the move.
+ * The move a drag performs, decided geometrically instead of by a screen
+ * direction table.
  *
  * A twist is a rotation about the hit face's outward normal n. The drag
  * direction in world space is d = screenX * cameraRight + screenY * cameraUp
@@ -864,107 +870,23 @@ function twistMove(normal, dragVec) {
   return null;
 }
 
-/*
- * Raycast a screen point against the cube and return the closest hit, or
- * null when the point is on empty space. Shared by the gesture handlers and
- * the test harness.
- */
-function pickAt(clientX, clientY) {
-  pointer.set(
-    (clientX / window.innerWidth) * 2 - 1,
-    -(clientY / window.innerHeight) * 2 + 1,
-  );
-  raycaster.setFromCamera(pointer, camera);
-  const hits = raycaster.intersectObjects(cubies.map((c) => c.group), true);
-  return hits.length ? hits[0] : null;
-}
-
-/* Snap a world-space face normal to a signed axis vector. */
-function snapNormal(object, faceNormal) {
-  const n = faceNormal.clone();
-  n.applyMatrix4(object.parent ? object.parent.matrixWorld : object.matrixWorld);
-  const abs = [Math.abs(n.x), Math.abs(n.y), Math.abs(n.z)];
-  const axisIdx = abs[0] >= abs[1] && abs[0] >= abs[2] ? 0
-    : abs[1] >= abs[2] ? 1 : 2;
-  const normal = [0, 0, 0];
-  normal[axisIdx] = n[axisIdx] > 0 ? 1 : -1;
-  return normal;
-}
-
-/*
- * Which axis a face's row and column run along, as indices into [x, y, z].
- * Read off FACE_LOCAL: the row direction is the coordinate that changes
- * between the face's first and second rows, the column direction between its
- * first and second columns.
- */
-const FACE_ROW_AXIS = (() => {
-  const out = [];
-  for (let f = 0; f < 6; f++) {
-    const grid = FACE_LOCAL[f];
-    const rowDelta = [0, 1, 2].map((i) => grid[1][0][i] - grid[0][0][i]);
-    const colDelta = [0, 1, 2].map((i) => grid[0][1][i] - grid[0][0][i]);
-    out.push([
-      rowDelta.findIndex((v) => v !== 0),
-      colDelta.findIndex((v) => v !== 0),
-    ]);
-  }
-  return out;
-})();
-
-/*
- * The sticker (facelet index) a hit belongs to.
- *
- * A hit on a coloured sticker plate is trivial: the plate is a child of the
- * cubie group and carries the facelet index in userData. A hit on the black
- * plastic body is not — the body has no sticker metadata — so the hit point
- * is resolved against the cubie's own coordinate instead: the body face the
- * ray struck gives the outward axis, and the point's dominant coordinates
- * give the row/column on that axis. That identifies exactly one facelet of
- * the face, which is what the panel-numbering rule needs.
- */
-function faceletAtHit(hit) {
-  if (hit.object.userData.facelet !== undefined) return hit.object.userData.facelet;
-
-  const [cx, cy, cz] = hit.object.userData.cubie.coord;
-  const p = hit.point;
-  const abs = [Math.abs(p.x - cx), Math.abs(p.y - cy), Math.abs(p.z - cz)];
-  const axisIdx = abs[0] >= abs[1] && abs[0] >= abs[2] ? 0
-    : abs[1] >= abs[2] ? 1 : 2;
-  const sign = [p.x - cx, p.y - cy, p.z - cz][axisIdx] > 0 ? 1 : -1;
-
-  const face = FACE_AXIS.findIndex((entry) => entry.axis === 'xyz'[axisIdx] && entry.dir === sign);
-  if (face < 0) return null;
-
-  const [rowAxis, colAxis] = FACE_ROW_AXIS[face];
-  const row = Math.round([p.x, p.y, p.z][rowAxis]);
-  const col = Math.round([p.x, p.y, p.z][colAxis]);
-  if (Math.abs(row) > 1 || Math.abs(col) > 1) return null;
-  return face * 9 + (row + 1) * 3 + (col + 1);
-}
-
 /* ------------------------------------------------------------------ *
- * 6a. Smart phone gestures — on touch there is no second button, so a
- *     one-finger gesture is told apart by where it starts:
+ * 6a. Smart phone orbit — on touch there is no second button, so the
+ *     camera is turned by a one-finger drag that starts on empty space.
+ *     TrackballControls already maps a one-finger touch to rotation
+ *     (onTouchStart -> STATE.TOUCH_ROTATE), but it only sees the gesture
+ *     if the canvas keeps receiving it: the controls call
+ *     setPointerCapture(pointerId), and per the Pointer Events spec a
+ *     captured pointer stops firing pointermove/pointerup on the
+ *     capturing element. Releasing the capture restores the drag the
+ *     controls need, and it is what makes one-finger orbit work at all
+ *     on touch.
  *
- *       • it starts on a cube panel  → a face turn, and the camera must
- *         not move for the whole gesture;
- *       • it starts on empty space  → the camera orbits as usual.
- *
- *     The split is decided synchronously on pointerdown, before the
- *     controls' own pointerdown handler runs (ours is registered first),
- *     and it then gates the controls' handlers through the prototype
- *     wrappers installed above.
- *
- *     A cube gesture is a drag-and-drop, not a swipe: the panel the drag
- *     starts on and the panel it is dropped on together pick which line of
- *     the face turns and which way (see dragDropMove below). The decision
- *     still has to happen on `pointermove` rather than `pointerup`: the
- *     controls call setPointerCapture(pointerId) on the canvas, and per the
- *     Pointer Events spec a captured pointer fires neither `pointermove` nor
- *     `pointerup` on the capturing element — the browser retargets them to
- *     the capture owner. `pointermove` is what the controls themselves rely
- *     on, so it is the only release-independent signal that is guaranteed to
- *     arrive.
+ *     The wrapper — rather than an extra pointerdown listener — is what
+ *     makes this reliable: listeners run in registration order, and the
+ *     controls registered theirs first, so a listener here would release
+ *     the capture before the controls re-applied it. Wrapping the method
+ *     puts the decision inside the call itself.
  * ------------------------------------------------------------------ */
 let drag = null;
 
@@ -989,146 +911,57 @@ function screenDragToWorld(dx, dy) {
 }
 
 /*
- * The panel (facelet index) under a screen point, or null when the point is
- * not on the cube. The drop half of the gesture uses this: the drop point is
- * wherever the finger is when the gesture ends, and it has to be resolved
- * against the cube as it is drawn at that moment.
+ * Decide the move a gesture performs the moment the drag is known.
+ *
+ * The decision has to happen on `pointermove`, not on `pointerup`: TrackballControls
+ * calls setPointerCapture(pointerId) on the canvas, and per the Pointer Events
+ * spec a captured pointer fires neither `pointermove` nor `pointerup` on the
+ * element that captured it — the browser retargets them to the capture owner.
+ * On touch that means the canvas `pointerup` handler never runs, so a gesture
+ * that waits for release silently does nothing. `pointermove` is what the
+ * controls themselves rely on, so it is guaranteed to arrive.
  */
-function panelAt(clientX, clientY) {
-  const hit = pickAt(clientX, clientY);
-  if (!hit) return null;
-  return faceletAtHit(hit);
-}
-
-/*
- * The move a drag-and-drop performs.
- *
- * Panels are numbered 1..9 on a face, reading order: top-left to top-right,
- * then middle-left to middle-right, then bottom-left to bottom-right — i.e.
- * exactly the row-major facelet layout this file already uses.
- *
- * Number the panels of the grabbed face as
- *
- *        1 2 3            row = (p - 1) / 3   (0 = top row)
- *        4 5 6            col = (p - 1) % 3   (0 = left column)
- *        7 8 9
- *
- * and let (dr, dc) be the drop panel's row/column minus the start panel's.
- * The gesture then turns the line of the face that runs from the start panel
- * toward the drop panel:
- *
- *   • dc > 0  → the start panel's horizontal line, turning toward the right;
- *   • dr > 0  → the start panel's vertical line, turning downward;
- *   • dc < 0  → the horizontal line, turning toward the left;
- *   • dr < 0  → the vertical line, turning upward.
- *
- * Diagonal drops resolve to the dominant axis (the larger of |dr|, |dc|),
- * ties preferring the horizontal line. A drop on the start panel itself, or
- * one that is too short to read, performs nothing.
- *
- * Both lines of a face are outer layers, so each choice is a plain face turn
- * about the face's own axis; only its direction changes.
- */
-function dragDropMove(startIndex, dropIndex) {
-  if (startIndex === null || dropIndex === null) return null;
-
-  const faceIndex = Math.floor(startIndex / 9);
-  if (Math.floor(dropIndex / 9) !== faceIndex) return null; // dropped off this face
-
-  const startRow = Math.floor((startIndex % 9) / 3);
-  const startCol = startIndex % 3;
-  const dropRow = Math.floor((dropIndex % 9) / 3);
-  const dropCol = dropIndex % 3;
-
-  const dr = dropRow - startRow;
-  const dc = dropCol - startCol;
-  if (dr === 0 && dc === 0) return null;
-
-  const horizontal = Math.abs(dc) >= Math.abs(dr) && dc !== 0;
-  const face = FACE_NAMES[faceIndex];
-  const [axis, layer, cwDir] = MOVES[face][0];
-
-  // The face's own right and down directions in cube space, read off FACE_LOCAL
-  // with the row/column axes derived from the layout above: the column axis is
-  // the one whose delta from panel 1 to panel 2 carries the sign of "right",
-  // the row axis the one whose delta from panel 1 to panel 4 carries "down".
-  const [rowAxis, colAxis] = FACE_ROW_AXIS[faceIndex];
-  const rightSign = Math.sign(FACE_LOCAL[faceIndex][0][1][colAxis] - FACE_LOCAL[faceIndex][0][0][colAxis]);
-  const downSign = Math.sign(FACE_LOCAL[faceIndex][1][0][rowAxis] - FACE_LOCAL[faceIndex][0][0][rowAxis]);
-
-  const right = [0, 0, 0];
-  right[colAxis] = rightSign;
-  const down = [0, 0, 0];
-  down[rowAxis] = downSign;
-
-  // A face turn is +cwDir about the face axis when it is clockwise seen from
-  // outside the face. Ask the move table which candidate carries the start
-  // panel along the requested screen direction — the same probe twistMove
-  // uses, so the sign can never drift from the move table.
-  //
-  // The direction the line of the face travels is read straight off the
-  // panel grid: dragging right moves the start panel's row rightward (the
-  // face's own "right"), dragging left moves it leftward, dragging down
-  // moves its column downward, dragging up moves it upward.
-  const wanted = horizontal
-    ? (dc > 0 ? right : right.map((v) => -v))
-    : (dr > 0 ? down : down.map((v) => -v));
-
-  for (const candidate of [face, face + "'"]) {
-    const [candAxis, candLayer, candDir] = MOVES[candidate][0];
-    const perm = axisPermutation(candAxis, candLayer, candDir);
-
-    // axisPermutation builds perm[source] = destination, so the start panel
-    // lands at perm[startIndex].
-    const destination = perm[startIndex];
-
-    const from = INDEX_TO_COORD[startIndex];
-    const to = INDEX_TO_COORD[destination];
-    const travel = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-    const dot = travel[0] * wanted[0] + travel[1] * wanted[1] + travel[2] * wanted[2];
-    if (dot > 0) return candidate;
-  }
-  return null;
-}
-
-/*
- * Commit a cube gesture from its start panel and the screen point it was
- * dropped on.
- */
-function commitDrag(dropX, dropY) {
+function commitDrag(dx, dy) {
   if (!drag) return;
-  const name = dragDropMove(drag.panel, panelAt(dropX, dropY));
+  const sx = dx;
+  const sy = -dy; // screen Y grows downward; world drag should follow screen up
+  if (Math.hypot(sx, sy) < 12) return; // too small: keep waiting for a real drag
+
+  const world = screenDragToWorld(sx, sy);
+  const name = twistMove(drag.normal, world);
   drag = null;
-  suppressCameraGesture = false;
-  applyCameraGestureSuppression();
   if (name) enqueue(name);
 }
 
 renderer.domElement.addEventListener('pointerdown', (event) => {
   // Desktop: the face-turn gesture uses the RIGHT button so it never fights
   // the left-drag orbit. Touch: there is no right button, so the gesture is
-  // told apart by where it starts — on a cube panel it turns a line of that
-  // face, on empty space it orbits the camera (which TrackballControls drives).
+  // told apart by where it starts — on a sticker it twists that face, on
+  // empty space it orbits the camera (which TrackballControls drives).
   const isFaceTwist = IS_TOUCH_DEVICE
     ? event.pointerType === 'touch'
     : event.button === 2;
   if (!isFaceTwist) { drag = null; return; }
 
-  const hit = pickAt(event.offsetX, event.offsetY);
-  const panel = hit ? faceletAtHit(hit) : null;
-  if (panel === null) {
-    // The gesture did not grab the cube: leave it to the camera.
-    drag = null;
-    return;
-  }
+  pointerNdc.set(
+    (event.offsetX / window.innerWidth) * 2 - 1,
+    -(event.offsetY / window.innerHeight) * 2 + 1,
+  );
+  raycaster.setFromCamera(pointerNdc, camera);
+  const hit = raycaster.intersectObjects(cubies.map((c) => c.group), true)[0];
+  if (!hit) { drag = null; return; }
 
-  drag = { panel };
+  // World normal of the hit face, snapped to an axis.
+  const n = hit.face.normal.clone();
+  n.applyMatrix4(hit.object.parent.matrixWorld); // cubie group world rotation
+  const abs = [Math.abs(n.x), Math.abs(n.y), Math.abs(n.z)];
+  const axisIdx = abs[0] >= abs[1] && abs[0] >= abs[2] ? 0
+    : abs[1] >= abs[2] ? 1 : 2;
+  const sign = [n.x, n.y, n.z][axisIdx] > 0 ? 1 : -1;
+  const normal = [0, 0, 0];
+  normal[axisIdx] = sign;
 
-  // A cube gesture must not rotate the camera, so suppress the controls for
-  // the rest of this gesture. This runs before the controls' own pointerdown
-  // handler (ours registered first), so the controls never see the gesture.
-  suppressCameraGesture = true;
-  applyCameraGestureSuppression();
+  drag = { x: event.offsetX, y: event.offsetY, normal };
 });
 
 renderer.domElement.addEventListener('pointermove', (event) => {
@@ -1137,7 +970,7 @@ renderer.domElement.addEventListener('pointermove', (event) => {
     ? event.pointerType === 'touch'
     : true; // the desktop drag already claimed the right button
   if (!isFaceTwist) return;
-  commitDrag(event.offsetX, event.offsetY);
+  commitDrag(event.offsetX - drag.x, event.offsetY - drag.y);
 });
 
 renderer.domElement.addEventListener('pointerup', (event) => {
@@ -1145,19 +978,11 @@ renderer.domElement.addEventListener('pointerup', (event) => {
   const isFaceTwist = IS_TOUCH_DEVICE
     ? event.pointerType === 'touch'
     : event.button === 2;
-  if (!isFaceTwist) { drag = null; suppressCameraGesture = false; applyCameraGestureSuppression(); return; }
-  // A release is the drop point. Even a release that never moved far enough
-  // to change panels has to clear the pending gesture so the next press
-  // starts clean.
-  commitDrag(event.offsetX, event.offsetY);
+  if (!isFaceTwist) { drag = null; return; }
+  // A desktop release that never moved far enough to commit still has to
+  // clear the pending gesture so the next press starts clean.
+  commitDrag(event.offsetX - drag.x, event.offsetY - drag.y);
   drag = null;
-});
-
-renderer.domElement.addEventListener('pointercancel', (event) => {
-  if (!drag) return;
-  drag = null;
-  suppressCameraGesture = false;
-  applyCameraGestureSuppression();
 });
 
 /* ------------------------------------------------------------------ *
@@ -1229,7 +1054,15 @@ function tick() {
   }
 
   updateHud(now);
-  controls.update();
+  /*
+   * A gesture that is grabbing the cube must not tumble the camera. Skipping
+   * update() for the whole gesture leaves the controls' rotation delta at zero
+   * (rotateCamera() re-syncs _movePrev to _moveCurr at its tail), so the
+   * camera stays exactly where it was. Zoom is untouched: wheel and pinch
+   * gestures drive _zoomStart/_zoomEnd, which still reach the controls
+   * through their own listeners.
+   */
+  if (grabPointerId === null) controls.update();
   renderer.render(scene, camera);
 }
 
@@ -1240,6 +1073,24 @@ window.addEventListener('resize', () => {
   // TrackballControls maps pointer motion through this screen rect, so it has
   // to be refreshed on every resize or vertical tumble stops tracking.
   controls.handleResize();
+});
+
+/*
+ * Re-sync the controls when a grab ends.
+ *
+ * update() was skipped for the whole grab, so the controls' cached eye vector
+ * still holds the pre-gesture rotation. Running update() once at the release
+ * recomputes it from the camera's real position and re-aims it at the target,
+ * which makes the next orbit start from where the camera actually is. The
+ * rotation delta is still zero at this point, so the camera does not move.
+ *
+ * The listener is registered after the controls' own pointerup handler, so
+ * theirs runs first and has already cleared its internal state.
+ */
+renderer.domElement.addEventListener('pointerup', (event) => {
+  if (event.pointerId !== grabPointerId) return;
+  grabPointerId = null;
+  controls.update();
 });
 
 newGame();
@@ -1263,13 +1114,10 @@ window.__CUBE_TEST__ = {
   isSolved,
   applyTurns,
   twistMove,
-  dragDropMove,
-  panelAt,
-  faceletAtHit,
-  pickAt,
   screenDragToWorld,
+  hitCubie,
+  grabPointerId,
   activePointerType,
-  suppressCameraGesture,
   canvasElement,
   camera,
   controls,
