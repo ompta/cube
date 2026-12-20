@@ -363,12 +363,21 @@ let activePointerType = null;
  * Which pointerId belongs to a gesture that is currently grabbing the cube.
  * TrackballControls keeps its rotation delta in private `_moveCurr`/`_movePrev`
  * that no outside code can reach, so the only lever we have over the camera is
- * whether update() runs. A grab therefore suppresses that call for the whole
- * gesture (see tick()), which freezes the camera: rotateCamera() ends by
- * copying _moveCurr into _movePrev, so skipping update() leaves the delta at
- * zero and the camera exactly where it was.
+ * whether rotateCamera() runs. A grab therefore sets controls.noRotate (see
+ * tick()), which skips rotateCamera() entirely — including its damping tail,
+ * which would otherwise keep turning the camera by the previous gesture's
+ * leftover angle and make the view creep after a release.
  */
 let grabPointerId = null;
+
+/*
+ * Whether a pointer is currently held down on the canvas. TrackballControls
+ * keeps its own pointer list private, so we mirror it here: a gesture that is
+ * not rotating (no pointer down, or a cube grab) must not let rotateCamera()'s
+ * damping tail run, which is what keeps the camera from creeping on idle
+ * frames after an orbit ends.
+ */
+let heldPointerId = null;
 
 /*
  * The raycaster used to tell a cube grab from an empty-space orbit. It is
@@ -401,6 +410,7 @@ function hitCubie(event) {
 
 canvasElement.addEventListener('pointerdown', (event) => {
   activePointerType = event.pointerType;
+  heldPointerId = event.pointerId;
 
   /*
    * Decide the camera policy for this gesture before the controls see it.
@@ -429,6 +439,7 @@ canvasElement.addEventListener('pointerdown', (event) => {
 canvasElement.addEventListener('pointercancel', (event) => {
   // A cancelled grab has to clear the flag or the next gesture inherits it.
   if (event.pointerId === grabPointerId) grabPointerId = null;
+  if (event.pointerId === heldPointerId) heldPointerId = null;
   activePointerType = null;
 });
 
@@ -1055,14 +1066,23 @@ function tick() {
 
   updateHud(now);
   /*
-   * A gesture that is grabbing the cube must not tumble the camera. Skipping
-   * update() for the whole gesture leaves the controls' rotation delta at zero
-   * (rotateCamera() re-syncs _movePrev to _moveCurr at its tail), so the
-   * camera stays exactly where it was. Zoom is untouched: wheel and pinch
-   * gestures drive _zoomStart/_zoomEnd, which still reach the controls
-   * through their own listeners.
+   * A gesture that is grabbing the cube must not tumble the camera.
+   *
+   * noRotate is the public lever: update() still runs, so it re-syncs the
+   * controls' private _eye from the camera's real position (the bookkeeping a
+   * grab needs), but rotateCamera() is skipped entirely, so the camera cannot
+   * move. Zoom stays live: wheel/pinch drive _zoomStart/_zoomEnd through their
+   * own listeners and zoomCamera() is untouched.
+   *
+   * The tail of rotateCamera() is a damping loop (`else if ( !staticMoving &&
+   * _lastAngle )`) that keeps turning the camera by the previous gesture's
+   * leftover angle even when _movePrev === _moveCurr. onMouseUp() clears _state
+   * but never zeroes _lastAngle, so without this gate the view creeps for many
+   * frames after every orbit - the "rotates a little bit" symptom. Suppress the
+   * tail whenever no gesture is actively rotating: a grab, or no pointer down.
    */
-  if (grabPointerId === null) controls.update();
+  controls.noRotate = grabPointerId !== null || heldPointerId === null;
+  controls.update();
   renderer.render(scene, camera);
 }
 
@@ -1076,21 +1096,20 @@ window.addEventListener('resize', () => {
 });
 
 /*
- * Re-sync the controls when a grab ends.
+ * Clear the grab flag when the gesture that was grabbing the cube ends.
  *
- * update() was skipped for the whole grab, so the controls' cached eye vector
- * still holds the pre-gesture rotation. Running update() once at the release
- * recomputes it from the camera's real position and re-aims it at the target,
- * which makes the next orbit start from where the camera actually is. The
- * rotation delta is still zero at this point, so the camera does not move.
+ * No re-sync is needed here: tick() runs update() on every frame with
+ * noRotate set, and update() recomputes the controls' private _eye from the
+ * camera's real position, so the controls are already in step with the camera
+ * by the time the next gesture starts.
  *
  * The listener is registered after the controls' own pointerup handler, so
  * theirs runs first and has already cleared its internal state.
  */
 renderer.domElement.addEventListener('pointerup', (event) => {
+  if (event.pointerId === heldPointerId) heldPointerId = null;
   if (event.pointerId !== grabPointerId) return;
   grabPointerId = null;
-  controls.update();
 });
 
 newGame();
