@@ -405,6 +405,9 @@ function hitCubie(event) {
     (event.offsetX / window.innerWidth) * 2 - 1,
     -(event.offsetY / window.innerHeight) * 2 + 1,
   );
+  scene.updateMatrixWorld(true);
+  camera.updateMatrix();
+  camera.updateMatrixWorld(true);
   raycaster.setFromCamera(pointerNdc, camera);
   return raycaster.intersectObjects(cubies.map((c) => c.group), true).length > 0;
 }
@@ -523,6 +526,7 @@ for (let x = -1; x <= 1; x++) {
           roughness: 0.3, metalness: 0.05, side: THREE.DoubleSide,
         });
         const sticker = new THREE.Mesh(stickerGeometry, material);
+        sticker.userData.faceletIndex = idx; // lets the raycast name the grabbed sticker
         const offset = CUBIE / 2 + 0.012;
         sticker.position.set(nx * offset, ny * offset, nz * offset);
         // A plane faces +Z by default; rotate it to point along the normal.
@@ -659,7 +663,7 @@ const toastEl = document.getElementById('toast');
 const hintEl = document.getElementById('hint');
 hintEl.innerHTML = IS_TOUCH_DEVICE
   ? 'Drag <b>the cube</b> to turn it — the camera stays put. <b>Drag empty space</b> to orbit — or tap the pad below.'
-  : 'Drag <b>a tile</b> to turn its layer — the camera stays put. <b>Drag empty space</b> to orbit — or type a move like <b>R U R\' U\'</b>.';
+  : 'Drag <b>a tile</b> to turn its layer — the camera stays put. <b>Drag a middle row</b> to turn just that line. <b>Drag empty space</b> to orbit — or type a move like <b>R U R\' U\'</b>.';
 
 /* `state` itself is declared up near the top of the file (see section 2) —
  * redeclaring it here would shadow it and break startTurn()/undo(). */
@@ -841,8 +845,15 @@ function redo() {
  * gesture asks for, and it must line up with +n for a clockwise turn. This
  * holds for every face at every camera angle, including U/D/B, which the old
  * screen-direction heuristic got wrong.
+ *
+ * faceletIndex, when supplied, is the exact sticker the press grabbed (the
+ * raycast tagged it). A grab that lands on a middle-line sticker — one whose
+ * coordinate is 0 along the drag's axis — turns that middle line instead of an
+ * outer face: the two middle lines through that sticker (the slice running
+ * along the drag and the row running across the face) are both tried, and the
+ * one whose sticker actually travels farthest along the drag wins.
  */
-function twistMove(normal, dragVec) {
+function twistMove(normal, dragVec, faceletIndex) {
   const face = { '1,0,0': 'R', '-1,0,0': 'L', '0,1,0': 'U', '0,-1,0': 'D',
                  '0,0,1': 'F', '0,0,-1': 'B' }[normal.join(',')];
   if (!face) return null;
@@ -855,6 +866,52 @@ function twistMove(normal, dragVec) {
     : abs[1] >= abs[2] ? 1 : 2;
   const dragSign = Math.sign(dragVec[dragAxis]);
 
+  // How far a turn carries a sticker along the drag: positive when the
+  // sticker moves with the gesture. perm[destination] = source, so the
+  // destination is wherever the source index appears in perm.
+  const travelScore = (index, axis, layer, dir) => {
+    const perm = axisPermutation(axis, layer, dir);
+    let destination = index;
+    for (let i = 0; i < perm.length; i++) if (perm[i] === index) destination = i;
+    const from = INDEX_TO_COORD[index];
+    const dest = INDEX_TO_COORD[destination];
+    return (dest[0] - from[0]) * dragVec[0]
+         + (dest[1] - from[1]) * dragVec[1]
+         + (dest[2] - from[2]) * dragVec[2];
+  };
+
+  // A middle-line grab turns the line itself, not an outer face. The grabbed
+  // sticker is on a middle line when it is not a corner — i.e. its coordinate
+  // has a zero component. Each candidate turn is about an axis a for which the
+  // sticker already sits in the middle layer (coordValue(c, a) === 0), so the
+  // turn actually carries it. The two candidates are the face-normal axis
+  // (drag the row across the face) and the third axis (the slice running with
+  // the drag); whichever carries the sticker farthest along the drag wins.
+  const grabbed = faceletIndex === undefined ? null : INDEX_TO_COORD[faceletIndex];
+  const onMiddleLine = grabbed && (grabbed[0] === 0 || grabbed[1] === 0 || grabbed[2] === 0);
+  if (grabbed && onMiddleLine) {
+    const normalAxis = normal[0] !== 0 ? 0 : normal[1] !== 0 ? 1 : 2;
+    const AXIS_NAME = ['x', 'y', 'z'];
+    const thirdAxis = 3 - normalAxis - dragAxis; // the remaining axis
+    let bestName = null;
+    let bestScore = 0;
+    for (const axisIdx of [normalAxis, thirdAxis]) {
+      const axis = AXIS_NAME[axisIdx];
+      // Only turn about an axis the sticker is centred on, so the turn moves
+      // this sticker rather than leaving it fixed.
+      if (grabbed[axisIdx] !== 0) continue;
+      for (const dir of [1, -1]) {
+        const score = travelScore(faceletIndex, axis, 0, dir);
+        if (score > bestScore) {
+          bestScore = score;
+          bestName = middleMoveName(axis, dir);
+        }
+      }
+    }
+    if (bestName) return bestName;
+    // Neither middle line follows the drag; fall through to the face turn.
+  }
+
   // The hit face's sticker sitting farthest against the drag — the one the
   // drag starts from and pushes.
   let hitIndex = faceIndex * 9;
@@ -864,23 +921,25 @@ function twistMove(normal, dragVec) {
     const score = coord[dragAxis] * dragSign;
     if (score < best) { best = score; hitIndex = faceIndex * 9 + i; }
   }
-  const sticker = INDEX_TO_COORD[hitIndex];
 
   // Ask the move table which candidate carries that sticker along the drag.
   for (const candidate of [face, face + "'"]) {
     const [candAxis, candLayer, candDir] = MOVES[candidate][0];
-    const perm = axisPermutation(candAxis, candLayer, candDir);
-
-    // perm[destination] = source, so invert it to find where hitIndex lands.
-    let destination = hitIndex;
-    for (let i = 0; i < perm.length; i++) if (perm[i] === hitIndex) destination = i;
-
-    const dest = INDEX_TO_COORD[destination];
-    const travel = [dest[0] - sticker[0], dest[1] - sticker[1], dest[2] - sticker[2]];
-    const dot = travel[0] * dragVec[0] + travel[1] * dragVec[1] + travel[2] * dragVec[2];
-    if (dot > 0) return candidate;
+    if (travelScore(hitIndex, candAxis, candLayer, candDir) > 0) return candidate;
   }
   return null;
+}
+
+/*
+ * The slice move that turns the middle layer (layer 0) about a world axis by
+ * dir. Named after the face the slice runs parallel to: M for x, E for y, S
+ * for z, matching the move table's M/E/S definitions (a clockwise face turn on
+ * the +side of that axis is FACE_DIR[axis]).
+ */
+function middleMoveName(axis, dir) {
+  const base = { x: 'M', y: 'E', z: 'S' }[axis];
+  const clockwise = { x: 1, y: -1, z: -1 }[axis]; // FACE_DIR, kept in sync
+  return dir === clockwise ? base : base + "'";
 }
 
 /* ------------------------------------------------------------------ *
@@ -941,7 +1000,7 @@ function commitDrag(dx, dy) {
   if (Math.hypot(sx, sy) < 12) return; // too small: keep waiting for a real drag
 
   const world = screenDragToWorld(sx, sy);
-  const name = twistMove(drag.normal, world);
+  const name = twistMove(drag.normal, world, drag.faceletIndex);
   drag = null;
   if (name) enqueue(name);
 }
@@ -957,13 +1016,29 @@ renderer.domElement.addEventListener('pointerdown', (event) => {
     (event.offsetX / window.innerWidth) * 2 - 1,
     -(event.offsetY / window.innerHeight) * 2 + 1,
   );
+  // The browser refreshes world matrices every render; refresh here so the
+  // raycast sees the current cube and camera even when no frame has run yet.
+  scene.updateMatrixWorld(true);
+  camera.updateMatrix();
+  camera.updateMatrixWorld(true);
   raycaster.setFromCamera(pointerNdc, camera);
-  const hit = raycaster.intersectObjects(cubies.map((c) => c.group), true)[0];
+  const hits = raycaster.intersectObjects(cubies.map((c) => c.group), true);
+  const hit = hits[0];
   if (!hit) { drag = null; return; }
 
+  // Prefer the first sticker mesh in the hit list so the grabbed sticker is
+  // named exactly; a body hit alone leaves faceletIndex undefined (outer-face
+  // fallback). The face normal comes from the sticker when there is one, so
+  // normal and faceletIndex describe the same grabbed sticker.
+  let stickerHit;
+  for (const h of hits) {
+    if (h.object.userData.faceletIndex !== undefined) { stickerHit = h; break; }
+  }
+  const normalHit = stickerHit || hit;
+
   // World normal of the hit face, snapped to an axis.
-  const n = hit.face.normal.clone();
-  n.applyMatrix4(hit.object.parent.matrixWorld); // cubie group world rotation
+  const n = normalHit.face.normal.clone();
+  n.applyMatrix4(normalHit.object.parent.matrixWorld); // cubie group world rotation
   const abs = [Math.abs(n.x), Math.abs(n.y), Math.abs(n.z)];
   const axisIdx = abs[0] >= abs[1] && abs[0] >= abs[2] ? 0
     : abs[1] >= abs[2] ? 1 : 2;
@@ -971,7 +1046,11 @@ renderer.domElement.addEventListener('pointerdown', (event) => {
   const normal = [0, 0, 0];
   normal[axisIdx] = sign;
 
-  drag = { x: event.offsetX, y: event.offsetY, normal };
+  // The exact sticker that was grabbed, when the ray hit a sticker mesh
+  // (undefined for a body hit, which keeps the outer-face-turn fallback).
+  drag = { x: event.offsetX, y: event.offsetY, normal,
+           faceletIndex: stickerHit ? stickerHit.object.userData.faceletIndex
+                                    : hit.object.userData.faceletIndex };
 });
 
 renderer.domElement.addEventListener('pointermove', (event) => {
@@ -1126,10 +1205,13 @@ window.__CUBE_TEST__ = {
   get state() { return state; },
   get queue() { return queue; },
   get history() { return history; },
+  get activeTurn() { return active; },
   get grabPointerId() { return grabPointerId; },
   get heldPointerId() { return heldPointerId; },
   get activePointerType() { return activePointerType; },
   MOVES,
+  INDEX_TO_COORD,
+  FACE_NAMES,
   enqueue,
   undo,
   redo,
@@ -1138,6 +1220,7 @@ window.__CUBE_TEST__ = {
   isSolved,
   applyTurns,
   twistMove,
+  middleMoveName,
   screenDragToWorld,
   hitCubie,
   tick,
