@@ -21,9 +21,10 @@
 import * as THREE from 'three';
 import { TrackballControls } from 'three/addons/controls/TrackballControls.js';
 
-/* Smart phone detection: touch devices get one-finger orbit + one-finger
- * face-twist gestures instead of the mouse's left-drag orbit / right-drag
- * twist split, and the on-screen control pad in index.html. */
+/* Touch devices get the on-screen control pad in index.html instead of the
+ * keyboard legend. The gesture split itself is the same for mouse and touch:
+ * a drag that starts on the cube twists a layer, one that starts on empty
+ * space orbits the camera (see hitCubie). */
 const IS_TOUCH_DEVICE = window.matchMedia?.('(pointer: coarse)').matches
   || navigator.maxTouchPoints > 0;
 
@@ -328,32 +329,13 @@ for (let f = 0; f < 6; f++) {
  */
 const stage = document.getElementById('stage');
 const canvas = stage.querySelector('canvas');
-/*
- * A headless harness (Node) has no GL context, so constructing a real WebGLRenderer
- * would throw. Fall back to a no-op renderer when the canvas cannot host a GL
- * context; the cube-state logic the harness checks never touches the renderer.
- */
-const renderer = (() => {
-  try {
-    return canvas
-      ? new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true })
-      : (() => {
-          const r = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-          stage.appendChild(r.domElement);
-          return r;
-        })();
-  } catch {
-    const stub = {
-      domElement: canvas ?? document.createElement('canvas'),
-      setPixelRatio: () => {},
-      setSize: () => {},
-      render: () => {},
-      setAnimationLoop: () => {},
-    };
-    stub.shadowMap = { enabled: false, type: null };
-    return stub;
-  }
-})();
+const renderer = canvas
+  ? new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true })
+  : (() => {
+      const r = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+      stage.appendChild(r.domElement);
+      return r;
+    })();
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
@@ -434,14 +416,14 @@ canvasElement.addEventListener('pointerdown', (event) => {
   /*
    * Decide the camera policy for this gesture before the controls see it.
    *
-   * A desktop right-button press is always a face twist, never an orbit, so
-   * it must not freeze the camera — the left-drag orbit stays exactly as it
-   * was. Touch has no second button, so every touch is told apart by where it
-   * starts: on the cube it twists, off the cube it orbits.
+   * The rule is the same for a mouse and for a finger: a press that lands on
+   * the cube is a layer twist and must freeze the camera, one that lands on
+   * empty space is an orbit and must not. hitCubie is the same raycast the
+   * twist listeners below perform, so the two can never disagree about what a
+   * gesture is — which is what lets a left-drag start a twist when it grabs a
+   * tile and an orbit when it does not.
    */
-  const isGrab = event.pointerType === 'touch'
-    ? hitCubie(event)
-    : event.button === 2 && hitCubie(event);
+  const isGrab = hitCubie(event);
 
   if (isGrab) {
     grabPointerId = event.pointerId;
@@ -467,7 +449,8 @@ canvasElement.addEventListener('pointercancel', (event) => {
   const original = canvasElement[method];
   canvasElement[method] = (pointerId) => {
     // Touch gestures and cube grabs stay uncaptured so the canvas keeps
-    // receiving the drag; mouse gestures keep the controls' default capture.
+    // receiving the drag; only an orbiting mouse gesture keeps the controls'
+    // default capture.
     if (activePointerType === 'touch' || pointerId === grabPointerId) return;
     original.call(canvasElement, pointerId);
   };
@@ -577,18 +560,6 @@ const queue = [];
 /* The move currently animating, or null. */
 let active = null;
 
-/*
- * The layer a drag-and-drop gesture is dragging, or null.
- *
- * A drag-and-drop is a grab-and-release: press on a sticker, drag the layer
- * partway, release. Unlike the tap-twist (which commits a whole quarter turn
- * the moment the drag is long enough), this gesture tracks the layer live: the
- * layer follows the finger while the pointer is down, and on release it snaps
- * to the quarter turn the drag asked for. The layer is chosen by the hit face
- * and the drag direction, exactly like twistMove() picks a move name.
- */
-let dragLayer = null;
-
 function startTurn(name) {
   const turns = MOVES[name];
   if (!turns) return;
@@ -688,7 +659,7 @@ const toastEl = document.getElementById('toast');
 const hintEl = document.getElementById('hint');
 hintEl.innerHTML = IS_TOUCH_DEVICE
   ? 'Drag <b>the cube</b> to turn it — the camera stays put. <b>Drag empty space</b> to orbit — or tap the pad below.'
-  : 'Drag to orbit the camera. <b>Right-drag a sticker</b> to turn it — the camera stays put — or type a move like <b>R U R\' U\'</b>.';
+  : 'Drag <b>a tile</b> to turn its layer — the camera stays put. <b>Drag empty space</b> to orbit — or type a move like <b>R U R\' U\'</b>.';
 
 /* `state` itself is declared up near the top of the file (see section 2) —
  * redeclaring it here would shadow it and break startTurn()/undo(). */
@@ -912,33 +883,17 @@ function twistMove(normal, dragVec) {
   return null;
 }
 
-/*
- * The layer a drag-and-drop gesture turns, resolved geometrically.
- *
- * twistMove() above already answers "which move name does this drag perform";
- * the drag-and-drop gesture needs the same answer in layer form: the axis the
- * layer turns about, which of the three layers it is, and which way. Every
- * move in MOVES is a list of quarter turns about a world axis, so the first
- * entry of the move name twistMove() returns is exactly that.
- */
-function dragTurn(normal, dragVec) {
-  const name = twistMove(normal, dragVec);
-  if (!name) return null;
-  const [axis, layer, dir] = MOVES[name][0];
-  return { name, axis, layer, dir };
-}
-
 /* ------------------------------------------------------------------ *
- * 6a. Smart phone orbit — on touch there is no second button, so the
- *     camera is turned by a one-finger drag that starts on empty space.
- *     TrackballControls already maps a one-finger touch to rotation
- *     (onTouchStart -> STATE.TOUCH_ROTATE), but it only sees the gesture
- *     if the canvas keeps receiving it: the controls call
- *     setPointerCapture(pointerId), and per the Pointer Events spec a
- *     captured pointer stops firing pointermove/pointerup on the
- *     capturing element. Releasing the capture restores the drag the
- *     controls need, and it is what makes one-finger orbit work at all
- *     on touch.
+ * 6a. The twist gesture — a drag that starts on the cube turns the layer
+ *     whose sticker was grabbed, in the direction the drag travels. The
+ *     camera stays put for the whole gesture; the camera is turned by a
+ *     drag that starts on empty space instead, which TrackballControls
+ *     drives. TrackballControls calls setPointerCapture(pointerId) on the
+ *     canvas, and per the Pointer Events spec a captured pointer fires
+ *     neither `pointermove` nor `pointerup` on the element that captured
+ *     it — the browser retargets them to the capture owner. The capture
+ *     wrapper above skips that call for a grab (and for every touch), so
+ *     the canvas keeps receiving the drag the listeners below need.
  *
  *     The wrapper — rather than an extra pointerdown listener — is what
  *     makes this reliable: listeners run in registration order, and the
@@ -992,14 +947,11 @@ function commitDrag(dx, dy) {
 }
 
 renderer.domElement.addEventListener('pointerdown', (event) => {
-  // Desktop: the face-turn gesture uses the RIGHT button so it never fights
-  // the left-drag orbit. Touch: there is no right button, so the gesture is
-  // told apart by where it starts — on a sticker it twists that face, on
-  // empty space it orbits the camera (which TrackballControls drives).
-  const isFaceTwist = IS_TOUCH_DEVICE
-    ? event.pointerType === 'touch'
-    : event.button === 2;
-  if (!isFaceTwist) { drag = null; return; }
+  // A drag that started on the cube is a layer twist, whatever pressed it.
+  // The capture wrapper above left that gesture uncaptured, which is what
+  // keeps this listener (and the ones below) able to see the drag at all; an
+  // orbit that started on empty space is left to TrackballControls.
+  if (event.pointerId !== grabPointerId) { drag = null; return; }
 
   pointerNdc.set(
     (event.offsetX / window.innerWidth) * 2 - 1,
@@ -1024,174 +976,17 @@ renderer.domElement.addEventListener('pointerdown', (event) => {
 
 renderer.domElement.addEventListener('pointermove', (event) => {
   if (!drag) return;
-  const isFaceTwist = IS_TOUCH_DEVICE
-    ? event.pointerType === 'touch'
-    : true; // the desktop drag already claimed the right button
-  if (!isFaceTwist) return;
+  if (event.pointerId !== grabPointerId) return;
   commitDrag(event.offsetX - drag.x, event.offsetY - drag.y);
 });
 
 renderer.domElement.addEventListener('pointerup', (event) => {
   if (!drag) return;
-  const isFaceTwist = IS_TOUCH_DEVICE
-    ? event.pointerType === 'touch'
-    : event.button === 2;
-  if (!isFaceTwist) { drag = null; return; }
-  // A desktop release that never moved far enough to commit still has to
-  // clear the pending gesture so the next press starts clean.
+  if (event.pointerId !== grabPointerId) { drag = null; return; }
+  // A release that never moved far enough to commit still has to clear the
+  // pending gesture so the next press starts clean.
   commitDrag(event.offsetX - drag.x, event.offsetY - drag.y);
   drag = null;
-});
-
-/* ------------------------------------------------------------------ *
- * 6c. Drag-and-drop layer turn — grab a sticker, drag the layer with the
- *     finger, release. The layer follows the pointer while it is held and
- *     snaps to the quarter turn the drag asked for on release.
- *
- *     This is the "drag and drop on the same face" gesture: press and
- *     release both land on one face, so the drag direction picks which of
- *     that face's four layers turns and which way. The layer is re-parented
- *     to a pivot (the same machinery startTurn() uses) and rotated by the
- *     projected drag angle each frame; on release the angle is snapped to
- *     the nearest quarter turn and baked back into the facelet state.
- * ------------------------------------------------------------------ */
-
-/* The pivot group a live drag rotates, and the cubies it currently holds. */
-let dragPivot = null;
-let dragMoving = null;
-
-/* The gesture in flight: hit face normal, press point, resolved layer turn,
- * and the angle the layer has turned so far (signed by the turn direction). */
-let dragGesture = null;
-
-/* Pixels-to-radians scale for the live drag; the snap on release removes
- * any drift, so the exact value only sets the feel. */
-const DRAG_RAD_PER_PX = 0.006;
-
-renderer.domElement.addEventListener('pointerdown', (event) => {
-  // A drag-and-drop is a face grab on either input: touch presses the cube,
-  // desktop uses the right button so it never fights the left-drag orbit.
-  const isGrab = event.pointerType === 'touch'
-    ? hitCubie(event)
-    : event.button === 2 && hitCubie(event);
-  if (!isGrab) return;
-
-  pointerNdc.set(
-    (event.offsetX / window.innerWidth) * 2 - 1,
-    -(event.offsetY / window.innerHeight) * 2 + 1,
-  );
-  raycaster.setFromCamera(pointerNdc, camera);
-  const hit = raycaster.intersectObjects(cubies.map((c) => c.group), true)[0];
-  if (!hit) return;
-
-  // World normal of the hit face, snapped to an axis.
-  const n = hit.face.normal.clone();
-  n.applyMatrix4(hit.object.parent.matrixWorld);
-  const abs = [Math.abs(n.x), Math.abs(n.y), Math.abs(n.z)];
-  const axisIdx = abs[0] >= abs[1] && abs[0] >= abs[2] ? 0
-    : abs[1] >= abs[2] ? 1 : 2;
-  const sign = [n.x, n.y, n.z][axisIdx] > 0 ? 1 : -1;
-  const normal = [0, 0, 0];
-  normal[axisIdx] = sign;
-
-  dragGesture = { normal, x: event.offsetX, y: event.offsetY, angle: 0, turn: null };
-});
-
-renderer.domElement.addEventListener('pointermove', (event) => {
-  if (!dragGesture) return;
-  const dx = event.offsetX - dragGesture.x;
-  const dy = event.offsetY - dragGesture.y;
-  if (Math.hypot(dx, dy) < 12) return; // too small: wait for a real drag
-
-  // Resolve the layer the first time the drag is long enough, then keep it:
-  // a drag-and-drop turns one layer throughout the gesture.
-  if (!dragGesture.turn) {
-    const world = screenDragToWorld(dx, dy);
-    const t = dragTurn(dragGesture.normal, world);
-    if (!t) return;
-    dragGesture.turn = t;
-
-    // Re-parent the layer to a pivot so it can follow the finger.
-    dragPivot = new THREE.Group();
-    scene.add(dragPivot);
-    dragMoving = cubies.filter((c) => coordValue(c.coord, t.axis) === t.layer);
-    for (const c of dragMoving) dragPivot.add(c.group);
-  }
-
-  // The layer follows the finger: rotate the pivot by the drag's angle about
-  // the turn axis, signed by the turn direction the drag asked for. This uses
-  // the same axis+dir convention startTurn()/stepTurn() animate with, so the
-  // live geometry matches the state the release bakes.
-  const angle = Math.hypot(dx, dy) * DRAG_RAD_PER_PX * dragGesture.turn.dir;
-  dragGesture.angle = angle;
-  dragPivot.rotation.set(0, 0, 0);
-  const axisVec = dragGesture.turn.axis === 'x'
-    ? new THREE.Vector3(1, 0, 0)
-    : dragGesture.turn.axis === 'y' ? new THREE.Vector3(0, 1, 0)
-    : new THREE.Vector3(0, 0, 1);
-  dragPivot.rotateOnWorldAxis(axisVec, angle);
-});
-
-renderer.domElement.addEventListener('pointerup', (event) => {
-  if (!dragGesture) return;
-  const gesture = dragGesture;
-  dragGesture = null;
-
-  // A release that never resolved a layer (too short a drag) leaves the cube
-  // untouched and the next press starts clean.
-  if (!gesture.turn) return;
-
-  // Snap the live angle to the nearest quarter turn and bake it into the
-  // facelet state, then hand the cubies back to the scene exactly like
-  // finishTurn() does.
-  const quarter = Math.PI / 2;
-  const snapped = Math.round(gesture.angle / quarter) * quarter;
-  // The drag direction already picked the layer and its way; the snap only
-  // decides how many quarter turns the finger clearly covered. A short drag
-  // still turns one quarter in the resolved direction, so the direction comes
-  // from the resolved turn, not from the (possibly-zero) snapped angle.
-  const times = Math.max(1, Math.round(Math.abs(gesture.angle) / quarter));
-  const dir = gesture.turn.dir;
-  const baked = [];
-  for (let i = 0; i < times; i++) baked.push([gesture.turn.axis, gesture.turn.layer, dir]);
-  state = applyTurns(state, baked);
-
-  // Re-set the pivot to the snapped angle before baking geometry, so the
-  // cubie positions land exactly on the quarter turn the state was baked to.
-  // The live pivot rotation tracked the unsnapped finger angle, which would
-  // otherwise leave the geometry a few degrees off the baked state.
-  const geomAngle = snapped !== 0 ? snapped : quarter * dir;
-  dragPivot.rotation.set(0, 0, 0);
-  const axisVec = gesture.turn.axis === 'x'
-    ? new THREE.Vector3(1, 0, 0)
-    : gesture.turn.axis === 'y' ? new THREE.Vector3(0, 1, 0)
-    : new THREE.Vector3(0, 0, 1);
-  dragPivot.rotateOnWorldAxis(axisVec, geomAngle);
-  dragPivot.updateMatrixWorld();
-  for (const c of dragMoving) {
-    c.group.applyMatrix4(dragPivot.matrixWorld);
-    c.group.position.set(
-      Math.round(c.group.position.x),
-      Math.round(c.group.position.y),
-      Math.round(c.group.position.z),
-    );
-    c.group.rotation.set(
-      Math.round(c.group.rotation.x / quarter) * quarter,
-      Math.round(c.group.rotation.y / quarter) * quarter,
-      Math.round(c.group.rotation.z / quarter) * quarter,
-    );
-    c.coord = [
-      Math.round(c.group.position.x),
-      Math.round(c.group.position.y),
-      Math.round(c.group.position.z),
-    ];
-    dragPivot.remove(c.group);
-    scene.add(c.group);
-  }
-  dragPivot.clear();
-  scene.remove(dragPivot);
-  dragPivot = null;
-  dragMoving = null;
 });
 
 /* ------------------------------------------------------------------ *
@@ -1315,13 +1110,26 @@ renderer.setAnimationLoop(tick);
 
 /*
  * Test hook. Exposes the module's internals to a harness that drives the
- * real code paths (see game.test.mjs). It is inert unless a harness asks
- * for it: nothing in the game itself reads window.__CUBE_TEST__.
+ * real code paths (see game.test.mjs).
+ *
+ * The mutable bindings (state, grabPointerId, heldPointerId, ...) are exposed
+ * as getters, not values: a plain property would snapshot whatever the
+ * binding held when this object literal ran, so a harness would read a stale
+ * array and a null grab flag long after the game reassigned them. A getter
+ * reads the live binding every time, which is what lets the harness observe
+ * the same values tick() and the pointer listeners see.
+ *
+ * It is inert unless a harness asks for it: nothing in the game itself reads
+ * window.__CUBE_TEST__.
  */
 window.__CUBE_TEST__ = {
+  get state() { return state; },
+  get queue() { return queue; },
+  get history() { return history; },
+  get grabPointerId() { return grabPointerId; },
+  get heldPointerId() { return heldPointerId; },
+  get activePointerType() { return activePointerType; },
   MOVES,
-  queue,
-  history,
   enqueue,
   undo,
   redo,
@@ -1330,23 +1138,13 @@ window.__CUBE_TEST__ = {
   isSolved,
   applyTurns,
   twistMove,
-  dragTurn,
   screenDragToWorld,
   hitCubie,
+  tick,
   canvasElement,
   camera,
   controls,
   cubies,
   scene,
-  // Live bindings: these are reassigned by the game (state = applyTurns(...),
-  // dragGesture = {...}, dragPivot = ..., dragMoving = ...), so expose them as
-  // getters that read the current value rather than the value captured when
-  // the hook was built.
-  get state() { return state; },
-  get dragGesture() { return dragGesture; },
-  get dragPivot() { return dragPivot; },
-  get dragMoving() { return dragMoving; },
-  get grabPointerId() { return grabPointerId; },
-  get activePointerType() { return activePointerType; },
 };
 
