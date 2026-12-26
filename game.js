@@ -391,6 +391,30 @@ const raycaster = new THREE.Raycaster();
 const pointerNdc = new THREE.Vector2();
 
 /*
+ * The sticker the player is currently pressing (the "panel" they grabbed to
+ * start a drag). While a grab is held down its material is lit up so the touch
+ * target is obvious; the highlight is cleared when the gesture releases or
+ * cancels.
+ */
+let grabbedSticker = null;
+
+/*
+ * Light a sticker up (or back down) by pushing its emissive glow. The colour
+ * stays the sticker's own hue so a lit panel reads as a brighter version of
+ * itself rather than a flat white.
+ */
+function setStickerHighlight(mesh, on) {
+  const mat = mesh.material;
+  if (on) {
+    mat.emissive.copy(mat.color);
+    mat.emissiveIntensity = 0.85;
+  } else {
+    mat.emissive.setRGB(0, 0, 0);
+    mat.emissiveIntensity = 1;
+  }
+}
+
+/*
  * Is this press grabbing the cube? The raycast is the same one the face-twist
  * gesture performs, so the two listeners can never disagree about what a
  * gesture is: a press that hits a cubie is a grab, one that hits empty space
@@ -409,7 +433,15 @@ function hitCubie(event) {
   camera.updateMatrix();
   camera.updateMatrixWorld(true);
   raycaster.setFromCamera(pointerNdc, camera);
-  return raycaster.intersectObjects(cubies.map((c) => c.group), true).length > 0;
+  const hits = raycaster.intersectObjects(cubies.map((c) => c.group), true);
+  // Remember the sticker mesh under the press so the grab handler can light it
+  // up; a body hit (no sticker) leaves grabbedSticker null.
+  let sticker;
+  for (const h of hits) {
+    if (h.object.userData.faceletIndex !== undefined) { sticker = h.object; break; }
+  }
+  grabbedSticker = sticker;
+  return hits.length > 0;
 }
 
 canvasElement.addEventListener('pointerdown', (event) => {
@@ -430,6 +462,8 @@ canvasElement.addEventListener('pointerdown', (event) => {
 
   if (isGrab) {
     grabPointerId = event.pointerId;
+    // Light up the panel the player just tapped so the grab target is obvious.
+    if (grabbedSticker) setStickerHighlight(grabbedSticker, true);
     /*
      * A captured pointer fires neither pointermove nor pointerup on the
      * element that captured it — the browser retargets them to the capture
@@ -439,10 +473,14 @@ canvasElement.addEventListener('pointerdown', (event) => {
     return;
   }
   grabPointerId = null;
+  grabbedSticker = null;
 });
 canvasElement.addEventListener('pointercancel', (event) => {
   // A cancelled grab has to clear the flag or the next gesture inherits it.
-  if (event.pointerId === grabPointerId) grabPointerId = null;
+  if (event.pointerId === grabPointerId) {
+    grabPointerId = null;
+    if (grabbedSticker) { setStickerHighlight(grabbedSticker, false); grabbedSticker = null; }
+  }
   if (event.pointerId === heldPointerId) heldPointerId = null;
   activePointerType = null;
 });
@@ -853,6 +891,24 @@ function redo() {
  * along the drag and the row running across the face) are both tried, and the
  * one whose sticker actually travels farthest along the drag wins.
  */
+/*
+ * The move name for a single-layer turn about a world axis at a given layer
+ * (layer in {-1, 0, +1}) by dir. Named after the face the layer sits on (the
+ * +side face, the -side face, or the middle slice), with the prime chosen so
+ * the resulting move performs exactly (axis, layer, dir) - kept consistent with
+ * the move table by using FACE_DIR as the clockwise-on-the-+side reference.
+ */
+function layerMoveName(axis, layer, dir) {
+  const plusFace  = { x: 'R', y: 'U', z: 'F' }[axis];
+  const minusFace = { x: 'L', y: 'D', z: 'B' }[axis];
+  const slice     = { x: 'M', y: 'E', z: 'S' }[axis];
+  const base = layer === 1 ? plusFace : layer === -1 ? minusFace : slice;
+  // The unprimed (clockwise) sense for this layer: +side and slice turn at
+  // FACE_DIR[axis]; the -side face turns at the opposite dir.
+  const unprimed = layer === -1 ? -FACE_DIR[axis] : FACE_DIR[axis];
+  return dir === unprimed ? base : base + "'";
+}
+
 function twistMove(normal, dragVec, faceletIndex) {
   const face = { '1,0,0': 'R', '-1,0,0': 'L', '0,1,0': 'U', '0,-1,0': 'D',
                  '0,0,1': 'F', '0,0,-1': 'B' }[normal.join(',')];
@@ -880,40 +936,39 @@ function twistMove(normal, dragVec, faceletIndex) {
          + (dest[2] - from[2]) * dragVec[2];
   };
 
-  // A middle-line grab turns the line itself, not an outer face. The grabbed
-  // sticker is on a middle line when it is not a corner — i.e. its coordinate
-  // has a zero component. Each candidate turn is about an axis a for which the
-  // sticker already sits in the middle layer (coordValue(c, a) === 0), so the
-  // turn actually carries it. The two candidates are the face-normal axis
-  // (drag the row across the face) and the third axis (the slice running with
-  // the drag); whichever carries the sticker farthest along the drag wins.
+  // The exact panel the press grabbed (the one lit up). When the ray hit only
+  // a body, faceletIndex is undefined and we fall back to the whole-face turn.
   const grabbed = faceletIndex === undefined ? null : INDEX_TO_COORD[faceletIndex];
-  const onMiddleLine = grabbed && (grabbed[0] === 0 || grabbed[1] === 0 || grabbed[2] === 0);
-  if (grabbed && onMiddleLine) {
+
+  if (grabbed) {
     const normalAxis = normal[0] !== 0 ? 0 : normal[1] !== 0 ? 1 : 2;
     const AXIS_NAME = ['x', 'y', 'z'];
     const thirdAxis = 3 - normalAxis - dragAxis; // the remaining axis
+
     let bestName = null;
     let bestScore = 0;
     for (const axisIdx of [normalAxis, thirdAxis]) {
       const axis = AXIS_NAME[axisIdx];
-      // Only turn about an axis the sticker is centred on, so the turn moves
-      // this sticker rather than leaving it fixed.
-      if (grabbed[axisIdx] !== 0) continue;
+      // The layer that turns is the panel's own coordinate along this axis
+      // (layer 0 is the middle slice, which still carries a panel that is off
+      // the axis line). travelScore below rejects any turn that would leave the
+      // panel fixed, so an on-axis candidate simply scores zero and loses.
+      const layer = grabbed[axisIdx];
       for (const dir of [1, -1]) {
-        const score = travelScore(faceletIndex, axis, 0, dir);
+        const score = travelScore(faceletIndex, axis, layer, dir);
         if (score > bestScore) {
           bestScore = score;
-          bestName = middleMoveName(axis, dir);
+          bestName = layerMoveName(axis, layer, dir);
         }
       }
     }
     if (bestName) return bestName;
-    // Neither middle line follows the drag; fall through to the face turn.
+    // Neither candidate carries the panel along the drag; fall through to the
+    // whole-face turn so a sloppy drag still does something sensible.
   }
 
-  // The hit face's sticker sitting farthest against the drag — the one the
-  // drag starts from and pushes.
+  // Whole-face fallback: the hit face's sticker sitting farthest against the
+  // drag, the one the drag starts from and pushes.
   let hitIndex = faceIndex * 9;
   let best = Infinity;
   for (let i = 0; i < 9; i++) {
@@ -1182,6 +1237,8 @@ renderer.domElement.addEventListener('pointerup', (event) => {
   if (event.pointerId === heldPointerId) heldPointerId = null;
   if (event.pointerId !== grabPointerId) return;
   grabPointerId = null;
+  // The gesture ended: put the panel back to its unlit colour.
+  if (grabbedSticker) { setStickerHighlight(grabbedSticker, false); grabbedSticker = null; }
 });
 
 newGame();
@@ -1209,6 +1266,8 @@ window.__CUBE_TEST__ = {
   get grabPointerId() { return grabPointerId; },
   get heldPointerId() { return heldPointerId; },
   get activePointerType() { return activePointerType; },
+  get grabbedSticker() { return grabbedSticker; },
+  setStickerHighlight,
   MOVES,
   INDEX_TO_COORD,
   FACE_NAMES,
@@ -1221,6 +1280,8 @@ window.__CUBE_TEST__ = {
   applyTurns,
   twistMove,
   middleMoveName,
+  layerMoveName,
+  STICKER_NORMAL,
   screenDragToWorld,
   hitCubie,
   tick,
